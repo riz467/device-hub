@@ -31,6 +31,38 @@ pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_USER + 10;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
+// DEVHUB: Duplicate SIZE_MINIMIZED messages can arrive before tray restore.
+// An empty active slot must not erase the callback already waiting to be restored.
+fn suspend_frame_request<T>(active: &Cell<Option<T>>, on_restore: &Cell<Option<T>>) {
+    if let Some(callback) = active.take() {
+        on_restore.set(Some(callback));
+    }
+}
+
+#[cfg(test)]
+mod frame_request_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_minimize_preserves_frame_request_across_restores() {
+        let on_restore = Cell::new(None);
+        let active = Cell::new(None);
+
+        for request in 1..=3 {
+            active.set(Some(request));
+            suspend_frame_request(&active, &on_restore);
+            assert_eq!(active.get(), None);
+
+            suspend_frame_request(&active, &on_restore);
+            assert_eq!(on_restore.get(), Some(request));
+
+            active.set(on_restore.take());
+            assert_eq!(active.get(), Some(request));
+            assert_eq!(on_restore.get(), None);
+        }
+    }
+}
+
 /// Coordinates window draws on the UI thread. Owned by the platform and
 /// shared with every window (like `WindowsPlatformState::cursor_visible`),
 /// because the coordination is inherently cross-window: while window A is
@@ -223,12 +255,12 @@ impl WindowsWindowInner {
         // reads `IsIconic` at delivery, so one call covers both directions.
         self.report_visibility();
 
-        // Don't resize the renderer when the window is minimized, but record that it was minimized so
-        // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
+        // Keep the renderer and its callback ready for the next non-minimized size.
         if wparam.0 == SIZE_MINIMIZED as usize {
-            self.state
-                .restore_from_minimized
-                .set(self.state.callbacks.request_frame.take());
+            suspend_frame_request(
+                &self.state.callbacks.request_frame,
+                &self.state.restore_from_minimized,
+            );
             return Some(0);
         }
 
